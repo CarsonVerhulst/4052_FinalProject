@@ -1,0 +1,261 @@
+---
+title: "Predicting NBA team scoring from pre-game features"
+author: "Carson Verhulst"
+date: "May 8, 2026"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    fig_caption: true
+    keep_tex: false
+geometry: margin=1in
+fontsize: 11pt
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{caption}
+  - \usepackage{float}
+  - \captionsetup[figure]{font=small,labelfont=bf}
+  - \captionsetup[table]{font=small,labelfont=bf}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE, message = FALSE, warning = FALSE,
+  fig.align = "center", out.width = "85%", fig.pos = "H"
+)
+suppressPackageStartupMessages({
+  library(dplyr); library(knitr); library(glmnet); library(randomForest)
+})
+
+train         <- read.csv("data/train.csv",                  stringsAsFactors = FALSE)
+test          <- read.csv("data/test.csv",                   stringsAsFactors = FALSE)
+features      <- read.csv("data/features.csv",               stringsAsFactors = FALSE)
+test_metrics  <- read.csv("data/test_metrics.csv",           stringsAsFactors = FALSE)
+test_temporal <- read.csv("data/test_metrics_temporal.csv",  stringsAsFactors = FALSE,
+                          check.names = FALSE)
+cv_summary    <- read.csv("data/cv_summary.csv",             stringsAsFactors = FALSE,
+                          row.names = 1, check.names = FALSE)
+cv_folds      <- read.csv("data/cv_fold_results.csv",        stringsAsFactors = FALSE)
+fits          <- readRDS("data/fits.rds")
+```
+
+# Introduction
+
+The question of this project is straightforward: can a small set of pre-game features predict how many points an NBA team will score in a given game? "Pre-game" here is strict. Every predictor uses only information that would have been available to a bettor or a coach before tipoff. No box-score quantities from the game being predicted appear anywhere in the model.
+
+This is an interesting case study for two reasons. First, sports outcomes have well-understood irreducible variance from sources that no statistical model can capture (in-game injuries, hot or cold shooting, foul trouble, garbage time). Studying how much variance pre-game features can explain is a clean way to see where the ceiling on prediction sits for this kind of data. Second, the comparison across regression methods is informative regardless of who wins. If a flexible nonlinear method beats a linear one, the underlying signal has structure worth modeling. If a linear method ties or wins, the relationship is roughly linear and parsimony pays off.
+
+The response variable is `team_score`, a strictly positive integer count of the points scored by one team in one game. The predictors are 14 pre-game features built from rolling 10-game averages of team and opponent box-score quantities, plus a home indicator, days of rest, a back-to-back flag, and the game number in the season. The dataset covers the 2025-26 NBA regular season and provides 2,152 modeling observations after a 10-game warmup filter. Three regression methods are compared: ordinary least squares, Lasso, and random forest. Comparison is done both on a held-out test set and through 10-fold cross-validation on the training set, with a temporal-split robustness check at the end.
+
+# Methods
+
+## Data and preprocessing
+
+Raw data was pulled with the `hoopR` R package, which wraps ESPN's NBA data feed. The pull returned 2,470 team-game rows (one per team per game) for the 2025-26 regular season covering October 21, 2025 through April 12, 2026. Initial exploration revealed three duplicate `(team_id, game_date)` pairs on February 15, 2026. These were All-Star Weekend exhibition games (Team Stars, Team Stripes, World) inserted into the regular-season feed with non-standard team identifiers. Real NBA franchises in the ESPN data use IDs 1 through 30; the exhibitions used six-digit IDs. They were dropped before any modeling.
+
+## Feature construction
+
+Every predictor was built so that, for any row, only games strictly *prior* to that row's date were used. A small `lag_roll_mean(x, k)` helper computed `mean(x[i-k : i-1])` for each row, returning `NA` when fewer than `k` prior games existed for that team. The first ten games of each team's season were therefore filtered out. This left 2,152 modeling rows.
+
+Rolling team features used $k = 10$ and covered six quantities: own points scored, points allowed, effective field goal percentage $\mathrm{eFG} = (\mathrm{FGM} + 0.5 \cdot \mathrm{FG3M}) / \mathrm{FGA}$, turnovers, offensive rebounds, and a possessions estimate $\mathrm{FGA} + 0.44 \cdot \mathrm{FTA} + \mathrm{TOV} - \mathrm{OREB}$. Opponent rolling features were computed by self-joining the same table back on `opponent_team_id` and `game_date`. Days of rest came from the gap to each team's previous game (capped at 7 to tame the All-Star break), and a back-to-back flag was derived from rest equal to one. The home indicator and game-number-in-season completed the predictor set.
+
+## Train/test split
+
+Twenty percent of the **games** (not rows) were held out as a test set. Both teams' rows from a held-out game went to the test set together. This avoids the subtle leakage in which the same game contributes correlated rows to both train and test. The split produced 1,722 training rows from 861 games and 430 test rows from 215 games. A second, temporal split is reported in the Results as a robustness check: train on games before March 16, 2026 (the natural 80th-percentile date) and test on games after.
+
+## Box-Cox
+
+Because the response is strictly positive, a Box-Cox transformation was considered. Fitting an OLS model with all 14 predictors on the training set and running `MASS::boxcox` returned $\hat{\lambda} = 0.83$ with 95% confidence interval $[0.53, 1.13]$. Since $\lambda = 1$ falls inside the interval, no transformation was applied. The Box-Cox plot is shown in Figure \ref{fig:boxcox}.
+
+## Methods compared
+
+Three methods spanning the bias-variance spectrum were fit:
+
+**Ordinary least squares** is the parametric baseline. It estimates a single coefficient per predictor with no regularization and provides a familiar reference point for both prediction and inference.
+
+**Lasso regression** adds an $L_1$ penalty: $\hat{\boldsymbol\beta} = \arg\min \, \text{RSS} + \lambda \sum_j |\beta_j|$. The penalty parameter was chosen by 10-fold cross-validation through `cv.glmnet`. Predictors were standardized internally by `glmnet`. Both `lambda.min` (lowest CV error) and `lambda.1se` (one standard error rule, more parsimonious) were retained for comparison. Lasso provides automatic variable selection: at large enough $\lambda$, irrelevant coefficients shrink exactly to zero.
+
+**Random forest** is the nonlinear comparison. The number of predictors sampled at each split (`mtry`) was tuned over the grid $\{2, 3, 4, 5, 6\}$ by minimizing out-of-bag MSE on the training set. The tuning chose $m = 3$, with $\text{OOB MSE} = 155.6$. Random forests can capture nonlinear effects and predictor interactions without specifying their form in advance.
+
+## Evaluation
+
+Methods were compared three ways. (i) RMSE, MAE, and $R^2$ on the held-out test set. (ii) 10-fold cross-validation on the training set with games stratified into folds, with paired t-tests on per-fold RMSE differences. For Lasso this was nested CV: `cv.glmnet` re-tuned $\lambda$ inside each outer fold. (iii) The temporal robustness check above. CV is the most rigorous comparison because it averages over ten independent partitions and supports formal paired tests. The single test split is included as a final unbiased check.
+
+# Results
+
+## Exploratory data analysis
+
+The response is approximately bell-shaped with mean 115.6 and standard deviation 13.5 (training set), ranging from 66 to 157 (Figure \ref{fig:hist}). The Box-Cox diagnostic in Figure \ref{fig:boxcox} confirms no transformation is needed.
+
+```{r hist, fig.cap="Distribution of training-set team\\_score. Approximately bell-shaped, ranging 66 to 157.", out.width="65%"}
+include_graphics("figures/01_response_hist.png")
+```
+
+```{r boxcox, fig.cap="Box-Cox log-likelihood. The 95\\% CI for $\\lambda$ contains 1, so no transformation was applied.", out.width="65%"}
+include_graphics("figures/02_boxcox.png")
+```
+
+The pairwise correlations between each predictor and `team_score` on the training set show a clear hierarchy. The opponent's recent points-allowed rate is by far the strongest single predictor ($r = +0.35$), followed by opponent pace ($r = +0.24$) and the team's own recent scoring volume ($r = +0.14$). Home court contributes a small positive bump ($r = +0.08$). Rest days, back-to-back status, and game number have correlations effectively at zero. The team's own efficiency (`team_efg_l10`, $r = +0.04$) is essentially uncorrelated with how many points it scores in the next game, which previews a multicollinearity result discussed below.
+
+## OLS
+
+OLS identifies six predictors as significant at $\alpha = 0.05$. The largest effect by t-value is opponent points allowed ($\hat\beta = 0.60$, $t = 9.8$, $p \approx 4 \times 10^{-22}$), confirming the EDA finding. Two coefficients flip sign relative to their pairwise correlation with the response: `team_efg_l10` ($\hat\beta = -84$, $p = 0.055$) and `team_pts_allow_l10` ($\hat\beta = -0.16$, $p = 0.009$). Both are correlated with the volume and pace predictors in the model. Once those are held fixed, the partial association reverses. This is a textbook multicollinearity pattern and provides part of the motivation for trying Lasso.
+
+```{r olscoef}
+ols <- fits$ols
+co  <- summary(ols)$coefficients
+co_tab <- data.frame(
+  Predictor = rownames(co),
+  Estimate  = round(co[,"Estimate"], 3),
+  `Std. Error` = round(co[,"Std. Error"], 3),
+  `t value` = round(co[,"t value"], 2),
+  `p value` = formatC(co[,"Pr(>|t|)"], digits = 2, format = "g"),
+  check.names = FALSE
+)
+kable(co_tab, caption = "OLS coefficients fit on the training set.", row.names = FALSE)
+```
+
+## Lasso
+
+At $\lambda_{1\text{se}} = 1.24$, Lasso retains only **two** predictors: `team_pts_l10` ($\hat\beta = 0.084$) and `opp_pts_allow_l10` ($\hat\beta = 0.524$). At $\lambda_{\min} = 0.019$ it keeps approximately ten predictors with light shrinkage and behaves nearly identically to OLS. The CV path is shown in Figure \ref{fig:lassocv}. The collapse to two predictors at the conservative $\lambda$ is the cleanest possible expression of the EDA finding: when the data is allowed to choose, the model becomes "what your team usually scores plus what the opponent usually allows."
+
+```{r lassocv, fig.cap="Lasso 10-fold CV. Vertical lines mark $\\lambda_{\\min}$ and $\\lambda_{1\\text{se}}$. Numbers on top axis are non-zero coefficients.", out.width="70%"}
+include_graphics("figures/05_lasso_cv.png")
+```
+
+## Random forest
+
+The tuned random forest ($m = 3$, 500 trees) ranks variable importance by `%IncMSE` and reproduces the same hierarchy: opponent points allowed dominates, followed by opponent pace, team scoring volume, and team pace. Home, rest, and back-to-back are near zero (Figure \ref{fig:rfimp}). The fact that two structurally different methods (a sparse linear model and a nonparametric ensemble) agree on the same variable hierarchy is a useful cross-check: the signal is real, it is small, and it is concentrated in a few predictors.
+
+```{r rfimp, fig.cap="Random forest variable importance (\\%IncMSE).", out.width="70%"}
+include_graphics("figures/06_rf_importance.png")
+```
+
+## Method comparison: 10-fold CV on training set
+
+The most rigorous comparison is 10-fold cross-validation on the training set (Table \ref{tab:cv}). Folds were stratified by game so that both rows of a game stayed together. For Lasso this was nested CV.
+
+```{r cvtab}
+cv_tab <- data.frame(
+  Method      = c("OLS", "Lasso ($\\lambda_{1\\text{se}}$)", "RF (mtry=3)"),
+  `RMSE mean` = round(cv_summary[c("OLS","Lasso","RF"), "RMSE_mean"], 3),
+  `RMSE SE`   = round(cv_summary[c("OLS","Lasso","RF"), "RMSE_se"],   3),
+  `MAE mean`  = round(cv_summary[c("OLS","Lasso","RF"), "MAE_mean"],  3),
+  check.names = FALSE
+)
+kable(cv_tab, caption = "\\label{tab:cv}10-fold CV summary on the training set (1,722 rows).",
+      row.names = FALSE, escape = FALSE)
+```
+
+Paired t-tests on the per-fold RMSE differences:
+
+```{r pairedt, results="asis"}
+pt1 <- t.test(cv_folds$OLS_RMSE, cv_folds$LASSO_RMSE, paired = TRUE)
+pt2 <- t.test(cv_folds$OLS_RMSE, cv_folds$RF_RMSE,    paired = TRUE)
+pt3 <- t.test(cv_folds$LASSO_RMSE, cv_folds$RF_RMSE,  paired = TRUE)
+ptab <- data.frame(
+  Comparison = c("OLS vs Lasso", "OLS vs RF", "Lasso vs RF"),
+  `Mean diff` = round(c(mean(cv_folds$OLS_RMSE - cv_folds$LASSO_RMSE),
+                        mean(cv_folds$OLS_RMSE - cv_folds$RF_RMSE),
+                        mean(cv_folds$LASSO_RMSE - cv_folds$RF_RMSE)), 3),
+  `p value`   = formatC(c(pt1$p.value, pt2$p.value, pt3$p.value),
+                        digits = 2, format = "g"),
+  check.names = FALSE
+)
+kable(ptab, row.names = FALSE,
+      caption = "Paired t-tests on per-fold RMSE differences (n = 10 folds).")
+```
+
+OLS reliably beats both flexible methods by approximately 0.20 RMSE, with paired-test p-values under 0.01. Lasso and RF are statistically indistinguishable. This was the opposite of the single-test-split ranking discussed next, and the more reliable comparison.
+
+## Held-out test set
+
+Numbers on the random 20% test split (Table \ref{tab:rand}) tell a slightly different story than CV. RF nominally wins by 0.07 RMSE, with the rest within 0.07 of one another. With only 215 games in the test set, this gap is well within the noise indicated by the CV standard errors above.
+
+```{r randtab}
+rt <- test_metrics
+rt <- rt[order(rt$RMSE), ]
+rt$model <- recode(rt$model,
+                   baseline  = "Baseline (mean)",
+                   ols       = "OLS",
+                   lasso_min = "Lasso (\\(\\lambda_{\\min}\\))",
+                   lasso_1se = "Lasso (\\(\\lambda_{1\\text{se}}\\))",
+                   rf        = "RF (mtry=3)")
+names(rt) <- c("Method", "RMSE", "MAE", "$R^2$")
+kable(rt, row.names = FALSE, digits = 3,
+      caption = "\\label{tab:rand}Random 20\\% test-split performance (430 rows).")
+```
+
+## Temporal robustness check
+
+Re-doing the analysis with a temporal split (train: November through March 15; test: March 16 through April 12) gives the picture in Table \ref{tab:temp}. OLS now wins by a clear 0.55 RMSE over RF and 0.67 RMSE over Lasso ($\lambda_{1\text{se}}$). The same parsimony story holds and gets stronger.
+
+\begin{table}[!h]
+\centering
+\caption{\label{tab:temp}Temporal-split test performance (438 rows from March 16 onward).}
+```{r temptab, results="asis"}
+tt <- test_temporal
+names(tt)[1] <- "Method"
+names(tt)[ncol(tt)] <- "$R^2$"
+print(kable(tt, row.names = FALSE, digits = 3, escape = FALSE,
+            format = "latex", booktabs = TRUE, linesep = ""))
+```
+\end{table}
+
+Two notes about this table. First, the $R^2$ values are roughly three times larger than the random-split numbers ($0.21$ vs $0.07$ for OLS), but this is **not** because the model became more predictive. The model's RMSE is actually slightly worse (12.46 vs 12.04). What changed is that late-season basketball has higher inherent score variance (baseline RMSE rose from 12.43 to 14.14), so the same residual variance against a larger denominator looks like a higher $R^2$. $R^2$ is a property of the model **relative to its test set**, not of the model alone. Second, the random forest degraded much more under the temporal shift than OLS did (RMSE +1.04 for RF vs +0.42 for OLS). This is what bias-variance theory predicts: more flexible methods are more sensitive to a test distribution that looks different from the training distribution, and late-season games (rotations changing for tanking and seeding) are not the same distribution as the full season.
+
+# Discussion
+
+## Preferred method and why
+
+The preferred method is **OLS**. The justification is not interpretability alone. OLS gives statistically reliable lower CV-RMSE than both flexible methods (paired t-tests, $p \approx 0.007$ and $p \approx 0.008$), and it strengthens its lead on the temporal robustness check (RMSE 12.46 vs 13.01 for RF). The predictive case and the interpretability case point the same way.
+
+The mechanism is bias-variance working out the simple way. With only 14 predictors and roughly 1,500 training rows, OLS is not overfitting. The relationship between rolling team form and game-level scoring is approximately linear over this feature space, so RF's flexibility has nothing to bite on, and shrinking to two predictors at $\lambda_{1\text{se}}$ throws away small but real signal in the rest. At $\lambda_{\min}$, Lasso converges to OLS, which is consistent with the same underlying message: the linear fit is right.
+
+## What the model says about basketball
+
+A practical reading of the OLS coefficients and the agreed-upon importance ordering across all three methods: a team's expected scoring tonight depends mostly on **who they're playing**, not on **how they've been playing**. The opponent's recent defensive porosity (`opp_pts_allow_l10`) is the single dominant predictor under any method or evaluation. Pace, both yours and the opponent's, contributes moderately. Your own recent shooting efficiency, your turnovers, and your rebounding all wash out of the analysis once volume and opponent quality are accounted for. Home court is a small but consistent positive ($+1.6$ points in OLS). Rest, back-to-back status, and game number contribute essentially nothing.
+
+The two coefficients that flipped sign in OLS (`team_efg_l10` and `team_pts_allow_l10`) are the multicollinearity story. Each is correlated with pace and volume features in the model, so their partial associations come out the opposite of their marginal associations. The Lasso result is consistent with this reading: at the parsimonious $\lambda$, both flipped predictors are dropped entirely.
+
+## Limitations
+
+Several real limitations frame how to read the $R^2 \approx 0.07$ on the random split. First, no team-identity fixed effect was included. The model has no way to encode that the Boston Celtics are a different team than the Charlotte Hornets except through their rolling stats, and rolling stats are noisy estimators of team strength. Second, no player-availability features were included. The single largest known driver of game-to-game scoring variance is who is on the active roster that night (star players resting, injuries, ejections, suspensions). This is the most important missing signal and the hardest to source reliably. Third, only one season of data was used. Multi-season pooling would stabilize the rolling features, especially for teams undergoing roster turnover. Fourth, even within this dataset, the temporal CV variant was not implemented (folds were stratified by game, not by date). A time-series CV scheme would be more honest about the autocorrelation in rolling features.
+
+## Future work
+
+The clearest path to improvement is bringing in player-availability data: an indicator for each team's top-3 scorers being active, or a minutes-restriction flag. A modest amount of injury-report scraping would likely move test-set $R^2$ meaningfully. Beyond that, modeling the *difference* in scoring between two teams (margin) instead of one team's score might be a cleaner formulation, since margin is symmetric around zero and the strictly-positive caveat for Box-Cox disappears. The methodology developed here would carry over directly.
+
+# References
+
+Gilani, S., et al. (2024). *hoopR: Access Men's Basketball Play by Play Data*. R package version 3.0.0. \url{https://hoopR.sportsdataverse.org}
+
+Underlying data accessed via ESPN's NBA stats feed, retrieved through the `hoopR` package on May 6, 2026.
+
+R Core Team (2026). *R: A Language and Environment for Statistical Computing*. R Foundation for Statistical Computing, Vienna, Austria. \url{https://www.R-project.org}
+
+Friedman, J., Hastie, T., and Tibshirani, R. (2010). Regularization Paths for Generalized Linear Models via Coordinate Descent. *Journal of Statistical Software*, 33(1), 1-22 (`glmnet`).
+
+Liaw, A. and Wiener, M. (2002). Classification and Regression by randomForest. *R News*, 2(3), 18-22.
+
+# Appendix
+
+## Code repository
+
+All R code for this project is in the GitHub repository at:
+
+\begin{center}
+\url{https://github.com/CarsonVerhulst/4052_FinalProject}
+\end{center}
+
+Repository layout:
+
+- `R/01_pull_data.R` — pull team box scores via `hoopR`, cache to `data/team_box_2025_26.csv`
+- `R/02_features.R` — build the 14 pre-game features (rolling-10, opponent join, rest)
+- `R/03_split_eda.R` — train/test split by game, EDA, Box-Cox
+- `R/04_models.R` — fit OLS, Lasso (CV-tuned), RF (OOB-tuned mtry)
+- `R/05_evaluate.R` — random-split test-set metrics + diagnostic figures
+- `R/06_cv_compare.R` — 10-fold CV comparison with paired t-tests
+- `R/07_temporal_split.R` — temporal-split robustness check
+- `report.Rmd` — this report (knit to PDF)
+- `data/` — cached CSVs and saved fits
+- `figures/` — generated PNGs used in the report

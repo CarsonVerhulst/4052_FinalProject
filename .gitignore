@@ -1,0 +1,28 @@
+# RStudio workspace cache
+.Rproj.user/
+
+# R session state
+.Rhistory
+.RData
+.Ruserdata
+.Renviron
+
+# macOS junk
+.DS_Store
+
+# LaTeX intermediates from knitr (the .pdf is kept; we don't keep_tex)
+*.aux
+*.log
+*.out
+*.toc
+*.bbl
+*.blg
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+
+# OS / editor cruft
+*~
+*.swp
+.vscode/
+.idea/
