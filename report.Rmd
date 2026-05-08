@@ -1,6 +1,6 @@
 ---
 title: "Predicting NBA team scoring from pre-game features"
-author: "Carson Verhulst"
+author: "Carson Verhulst and Mia Oleshko"
 date: "May 8, 2026"
 output:
   pdf_document:

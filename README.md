@@ -1,6 +1,6 @@
 # Predicting NBA team scoring from pre-game features
 
-STAT 4052 final project. Carson Verhulst, Spring 2026.
+STAT 4052 final project. Carson Verhulst and Mia Oleshko, Spring 2026.
 
 The project builds 14 pre-game features for each team-game in the 2025-26 NBA regular season and compares OLS, Lasso, and Random Forest at predicting `team_score`. Final report: `report.pdf`.
 
